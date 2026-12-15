@@ -1,0 +1,40 @@
+# ==== Python ====
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache/
+.coverage
+dist/
+build/
+
+# ==== Variables de entorno ====
+.env
+.env.local
+
+# ==== Bases de datos locales ====
+*.db
+*.sqlite
+*.sqlite3
+
+# ==== Node / Frontend ====
+node_modules/
+npm-debug.log
+coverage/
+
+# ==== IDEs ====
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ==== Logs ====
+*.log
+
+# ==== SO ====
+.DS_Store
+Thumbs.db
