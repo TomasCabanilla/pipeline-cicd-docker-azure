@@ -1,0 +1,11 @@
+# Lo que NO se manda a Docker al construir la imagen (mas rapido y mas chico)
+.git
+node_modules
+cypress
+coverage
+**/__pycache__
+**/*.pyc
+back/tests
+front/front_tests
+*.xml
+*.md
