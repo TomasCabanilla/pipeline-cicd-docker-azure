@@ -1,0 +1,47 @@
+{
+  "name": "tp-5-azure",
+  "version": "1.0.0",
+  "description": "Gestor de tareas - Ingenieria de Software 3 (TP5 a TP8)",
+  "main": "index.js",
+  "scripts": {
+    "test": "jest --coverage",
+    "test:ci": "jest --coverage --ci --reporters=default --reporters=jest-junit"
+  },
+  "jest": {
+    "testMatch": [
+      "**/front_tests/**/*.test.js"
+    ],
+    "collectCoverageFrom": [
+      "front/front_tests/**/*.js",
+      "!front/front_tests/**/*.test.js",
+      "!**/node_modules/**"
+    ],
+    "coverageDirectory": "coverage",
+    "coverageReporters": [
+      "text-summary",
+      "lcov",
+      "cobertura"
+    ],
+    "coverageThreshold": {
+      "global": {
+        "lines": 70,
+        "statements": 70,
+        "functions": 70,
+        "branches": 70
+      }
+    }
+  },
+  "jest-junit": {
+    "outputDirectory": ".",
+    "outputName": "junit-front.xml"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "jest": "^29.0.0",
+    "jest-junit": "^16.0.0",
+    "cypress": "^13.0.0",
+    "mocha-junit-reporter": "^2.2.1"
+  }
+}

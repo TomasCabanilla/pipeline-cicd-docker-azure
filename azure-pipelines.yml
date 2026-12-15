@@ -1,0 +1,343 @@
+# ============================================================================
+# Pipeline CI/CD - Gestor de Tareas (TP5 a TP8)
+#   Test -> Build -> Deploy QA -> (aprobacion) -> Deploy PROD
+#   CI = Test + Build | CD (entrega continua) = Deploy QA + Deploy PROD
+#   Artefacto unico: una imagen Docker construida UNA vez; QA y PROD corren la misma.
+# ============================================================================
+
+# Cada push a tp8 genera un evento; este trigger lo detecta y un agente corre el pipeline.
+trigger:
+  branches:
+    include:
+      - tp8
+
+# Al correrlo a mano se puede apagar el Quality Gate de Sonar (solo en una emergencia).
+parameters:
+  - name: sonarBloqueante
+    displayName: 'El Quality Gate de SonarCloud frena el pipeline'
+    type: boolean
+    default: true
+
+variables:
+  azureSubscription: 'azure-tp05-connection'   # service connection a Azure (no hay claves en el YAML)
+  resourceGroup: 'rg-tp05-Aguirre-Cabanilla'
+  appNameQA: 'webapp-tp8-qa-aguirre-cabanilla'
+  appNamePROD: 'webapp-tp8-prod-aguirre-cabanilla'
+  urlQA: 'webapp-tp8-qa-aguirre-cabanilla.azurewebsites.net'
+  urlPROD: 'webapp-tp8-prod-aguirre-cabanilla.azurewebsites.net'
+
+  dockerRegistryServiceConnection: 'dockerhub-tp8-connection'  # service connection a Docker Hub
+  imageRepository: '2205697/mi-backend-tp8'
+  imageTag: '$(Build.BuildId)'   # tag = numero de build (unico). Build, QA y PROD usan el mismo. Nunca 'latest'.
+
+stages:
+
+# ============================================================================
+# 1. TEST (CI): tests unitarios + coverage + SonarCloud
+# Va primero: es lo mas rapido y no necesita nada desplegado (la base es un mock).
+# Frena si: falla un test, coverage < 70 % (back o front) o Sonar en rojo.
+# ============================================================================
+- stage: Test
+  displayName: 'Test: unitarios + coverage + SonarCloud'
+  jobs:
+  # job = bloque de pasos que corre UN agente (una VM). Esta etapa tiene un solo job.
+  - job: TestJob
+    displayName: 'Tests unitarios y analisis estatico'
+    pool:
+      vmImage: 'ubuntu-latest'   # agente: VM Linux de Microsoft, nueva en cada corrida
+
+    # steps = los pasos, en orden. "task" = tarea ya hecha de Azure; "script" = comandos de terminal.
+    steps:
+    - checkout: self   # descarga el codigo del repo en la VM
+
+    # Sonar se prepara ANTES de los tests para poder leer despues su coverage.
+    # qualitygate.wait=true: el analisis espera el Quality Gate y falla si da rojo (bloqueante).
+    - task: SonarCloudPrepare@3
+      displayName: 'Preparar analisis SonarCloud'
+      inputs:
+        SonarCloud: 'SonarCloudTomi'   # service connection a SonarCloud
+        organization: 'tomascabanilla'
+        scannerMode: 'CLI'
+        configMode: 'file'
+        extraProperties: |
+          sonar.qualitygate.wait=${{ parameters.sonarBloqueante }}
+          sonar.qualitygate.timeout=300
+
+    # Instala Python en la VM (viene vacia).
+    - task: UsePythonVersion@0
+      displayName: 'Python 3.11'
+      inputs:
+        versionSpec: '3.11'
+
+    # Backend: pytest con mongomock (base falsa) para aislar. --cov-fail-under=70 es el gate de coverage.
+    - script: |
+        python -m pip install --upgrade pip
+        python -m pip install -r back/requirements-dev.txt
+        python -m pytest back/tests \
+          --cov=back --cov-config=.coveragerc \
+          --cov-report=xml:coverage-back.xml --cov-report=term \
+          --cov-fail-under=70 \
+          --junitxml=junit-back.xml
+      displayName: 'Tests backend (pytest) + coverage >= 70%'
+
+    # Node = JavaScript fuera del navegador; hace falta para correr Jest.
+    - task: NodeTool@0
+      displayName: 'Node 18'
+      inputs:
+        versionSpec: '18.x'
+
+    - script: npm ci || npm install   # instala las librerias del front (Jest)
+      displayName: 'Instalar dependencias del front'
+
+    # Frontend: Jest. El minimo de 70 % esta en package.json (coverageThreshold).
+    - script: npm run test:ci
+      displayName: 'Tests frontend (Jest) + coverage >= 70%'
+
+    # Publica resultados y coverage en el run, aunque algo haya fallado (para ver que fue).
+    - task: PublishTestResults@2
+      displayName: 'Publicar resultados de tests (back + front)'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: |
+          junit-back.xml
+          junit-front.xml
+        testRunTitle: 'Unit tests back + front'
+
+    - task: PublishCodeCoverageResults@2
+      displayName: 'Publicar coverage (back + front)'
+      condition: succeededOrFailed()
+      inputs:
+        summaryFileLocation: |
+          $(System.DefaultWorkingDirectory)/coverage-back.xml
+          $(System.DefaultWorkingDirectory)/coverage/cobertura-coverage.xml
+
+    # Analyze: Sonar lee el codigo (sin ejecutarlo). Publish: muestra el resultado en el run.
+    - task: SonarCloudAnalyze@3
+      displayName: 'Analisis SonarCloud (Quality Gate bloqueante)'
+
+    - task: SonarCloudPublish@2
+      displayName: 'Publicar Quality Gate en el run'
+      inputs:
+        pollingTimeoutSec: '300'
+
+# ============================================================================
+# 2. BUILD (CI): se construye EL artefacto, la imagen Docker
+# Solo si Test paso. Se construye UNA vez y se sube a Docker Hub con el tag del build.
+# Es el unico lugar donde se construye la imagen: QA y PROD solo la descargan.
+# ============================================================================
+- stage: Build
+  displayName: 'Build: imagen Docker -> Docker Hub'
+  dependsOn: Test
+  condition: succeeded()   # fail fast: si Test fallo, esto no corre
+  jobs:
+  - job: BuildJob
+    displayName: 'Construir y subir la imagen'
+    pool:
+      vmImage: 'ubuntu-latest'
+
+    steps:
+    - checkout: self
+
+    # docker build (con el Dockerfile) + docker push a Docker Hub: 2205697/mi-backend-tp8:<build>
+    - task: Docker@2
+      displayName: 'docker build + push ($(imageRepository):$(imageTag))'
+      inputs:
+        command: buildAndPush
+        containerRegistry: $(dockerRegistryServiceConnection)
+        repository: $(imageRepository)
+        dockerfile: Dockerfile
+        buildContext: .
+        tags: |
+          $(imageTag)
+
+# ============================================================================
+# 3. DEPLOY QA (CD): QA baja la imagen, la enciende y se prueba con todo real
+# Config de QA desde el variable group QA-Variables (secretos fuera del codigo).
+# Frena si: /health no responde 200 con la version del build, o falla Cypress.
+# ============================================================================
+- stage: DeployQA
+  displayName: 'Deploy QA + health check + Cypress'
+  dependsOn: Build
+  condition: succeeded()
+  variables:
+    - group: QA-Variables          # MONGO_URI (secreto) y DB_NAME de QA
+    - name: appEnv
+      value: 'QA'
+    - name: gunicornWorkers
+      value: '1'
+
+  jobs:
+  - deployment: QAdeploy           # queda en el historial del environment QA
+    displayName: 'Desplegar contenedor en QA'
+    environment: 'QA'
+    pool:
+      vmImage: ubuntu-latest
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none         # no hay archivos: el artefacto esta en Docker Hub
+
+          - task: AzureCLI@2
+            displayName: 'Encender App Service QA'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az webapp start --name $(appNameQA) --resource-group $(resourceGroup) || true
+
+          # Variables de entorno del contenedor: misma imagen, distinta configuracion por entorno.
+          - task: AzureAppServiceSettings@1
+            displayName: 'Configurar variables de QA'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appName: $(appNameQA)
+              resourceGroupName: $(resourceGroup)
+              appSettings: |
+                [
+                  {"name":"MONGO_URI","value":"$(MONGO_URI)","slotSetting":false},
+                  {"name":"DB_NAME","value":"$(DB_NAME)","slotSetting":false},
+                  {"name":"APP_ENV","value":"$(appEnv)","slotSetting":false},
+                  {"name":"APP_VERSION","value":"$(imageTag)","slotSetting":false},
+                  {"name":"CORS_ORIGINS","value":"https://$(urlQA)","slotSetting":false},
+                  {"name":"WEBSITES_PORT","value":"8000","slotSetting":false}
+                ]
+
+          # El deploy: le indica al App Service que imagen usar; el App Service la baja y la enciende.
+          - task: AzureWebAppContainer@1
+            displayName: 'Desplegar imagen $(imageTag) en QA'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appName: $(appNameQA)
+              resourceGroupName: $(resourceGroup)
+              containers: 'index.docker.io/$(imageRepository):$(imageTag)'
+              containerCommand: 'gunicorn --bind 0.0.0.0:8000 --workers $(gunicornWorkers) --timeout 120 --access-logfile - app:app'
+
+          # Health check: reintenta ~7 min hasta que /health de 200 con la version de ESTE build.
+          - script: |
+              URL="https://$(urlQA)/health"
+              for i in $(seq 1 28); do
+                BODY=$(curl -s --max-time 20 "$URL" || true)
+                CODE=$(curl -s -o /dev/null --max-time 20 -w "%{http_code}" "$URL" || true)
+                echo "Intento $i -> HTTP $CODE | $BODY"
+                if [ "$CODE" = "200" ] && echo "$BODY" | grep -q '"version": *"$(imageTag)"'; then
+                  echo "QA OK: responde la version $(imageTag)"
+                  exit 0
+                fi
+                sleep 15
+              done
+              echo "##vso[task.logissue type=error]Health check de QA fallo: la app no respondio 200 con la version $(imageTag)"
+              exit 1
+            displayName: 'Health check QA (bloqueante)'
+
+          # Tests de integracion (E2E): Cypress contra la app real de QA (con Atlas).
+          - checkout: self           # los deployment jobs no bajan el codigo solos
+
+          - task: NodeTool@0
+            displayName: 'Node 18 para Cypress'
+            inputs:
+              versionSpec: '18.x'
+
+          - script: |
+              npm ci || npm install
+              npx cypress run \
+                --config baseUrl=https://$(urlQA) \
+                --reporter mocha-junit-reporter \
+                --reporter-options mochaFile=cypress-results.xml
+            displayName: 'Tests E2E Cypress contra QA (bloqueante)'
+
+          - task: PublishTestResults@2
+            displayName: 'Publicar resultados de Cypress'
+            condition: always()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'cypress-results.xml'
+              testRunTitle: 'Cypress E2E (QA)'
+
+# ============================================================================
+# 4. DEPLOY PROD (CD con aprobacion manual)
+# El environment PROD tiene un Approval check (configurado en Azure DevOps): el
+# pipeline se frena hasta que una persona aprueba. Por eso es entrega continua.
+# Despliega LA MISMA imagen que paso QA, con la config de PROD (3 workers, HTTPS, Always On).
+# ============================================================================
+- stage: DeployPROD
+  displayName: 'Deploy PROD (con aprobacion)'
+  dependsOn: DeployQA
+  condition: succeeded()
+  variables:
+    - group: Production-Variables  # MONGO_URI (secreto) y DB_NAME de PROD
+    - name: appEnv
+      value: 'PROD'
+    - name: gunicornWorkers
+      value: '3'
+
+  jobs:
+  - deployment: PRODdeploy
+    displayName: 'Desplegar contenedor en PROD'
+    environment: 'PROD'            # aca espera la aprobacion
+    pool:
+      vmImage: ubuntu-latest
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+
+          - task: AzureCLI@2
+            displayName: 'Encender y endurecer App Service PROD'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az webapp start --name $(appNamePROD) --resource-group $(resourceGroup) || true
+                az webapp update --name $(appNamePROD) --resource-group $(resourceGroup) --https-only true || echo "No se pudo forzar HTTPS"
+                az webapp config set --name $(appNamePROD) --resource-group $(resourceGroup) --always-on true \
+                  || echo "Always On no disponible en este plan (F1). En B1 o superior queda activo."
+
+          - task: AzureAppServiceSettings@1
+            displayName: 'Configurar variables de PROD'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appName: $(appNamePROD)
+              resourceGroupName: $(resourceGroup)
+              appSettings: |
+                [
+                  {"name":"MONGO_URI","value":"$(MONGO_URI)","slotSetting":false},
+                  {"name":"DB_NAME","value":"$(DB_NAME)","slotSetting":false},
+                  {"name":"APP_ENV","value":"$(appEnv)","slotSetting":false},
+                  {"name":"APP_VERSION","value":"$(imageTag)","slotSetting":false},
+                  {"name":"CORS_ORIGINS","value":"https://$(urlPROD)","slotSetting":false},
+                  {"name":"WEBSITES_PORT","value":"8000","slotSetting":false}
+                ]
+
+          # Misma linea que en QA: mismo tag = misma imagen que se probo.
+          - task: AzureWebAppContainer@1
+            displayName: 'Desplegar imagen $(imageTag) en PROD'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appName: $(appNamePROD)
+              resourceGroupName: $(resourceGroup)
+              containers: 'index.docker.io/$(imageRepository):$(imageTag)'
+              containerCommand: 'gunicorn --bind 0.0.0.0:8000 --workers $(gunicornWorkers) --timeout 120 --access-logfile - app:app'
+
+          # Si falla: rollback = volver a desplegar el tag anterior (sigue en Docker Hub).
+          - script: |
+              URL="https://$(urlPROD)/health"
+              for i in $(seq 1 28); do
+                BODY=$(curl -s --max-time 20 "$URL" || true)
+                CODE=$(curl -s -o /dev/null --max-time 20 -w "%{http_code}" "$URL" || true)
+                echo "Intento $i -> HTTP $CODE | $BODY"
+                if [ "$CODE" = "200" ] && echo "$BODY" | grep -q '"version": *"$(imageTag)"'; then
+                  echo "PROD OK: responde la version $(imageTag)"
+                  exit 0
+                fi
+                sleep 15
+              done
+              echo "##vso[task.logissue type=error]Health check de PROD fallo: hacer rollback al tag anterior"
+              exit 1
+            displayName: 'Health check PROD (bloqueante)'
