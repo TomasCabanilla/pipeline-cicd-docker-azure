@@ -1,0 +1,5 @@
+# Configuracion de coverage (pytest-cov): mide el codigo de la app, no los tests.
+[run]
+source = back
+omit =
+    back/tests/*
