@@ -38,3 +38,11 @@ coverage/
 # ==== SO ====
 .DS_Store
 Thumbs.db
+
+# ==== Salidas de tests ====
+test-results/
+
+# ==== Reportes de tests ====
+coverage-back.xml
+junit-*.xml
+cypress-results.xml
